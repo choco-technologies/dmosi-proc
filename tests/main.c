@@ -577,6 +577,131 @@ void test_process_kill(void)
 
 // -----------------------------------------
 //
+//      Test: Process signals
+//
+// -----------------------------------------
+void test_process_signals(void)
+{
+    printf("\n=== Testing process signals ===\n");
+
+    // The exit status a signal-killed process exits with is base + signal number
+    TEST_ASSERT(DMOSI_SIGNAL_EXIT_STATUS(DMOSI_SIGNAL_INT) == DMOSI_SIGNAL_EXIT_STATUS_BASE + 2,
+                "DMOSI_SIGNAL_EXIT_STATUS(INT) is the base plus the signal number");
+
+    // Default disposition: delivering a signal kills the process with the
+    // signal-derived exit status
+    dmosi_process_t proc = dmosi_process_create("signal_proc", "test_module", NULL);
+    TEST_ASSERT(proc != NULL, "Create process for signal test");
+
+    TEST_ASSERT(dmosi_process_signal(proc, DMOSI_SIGNAL_INT) == 0,
+                "Delivering a signal with the default disposition succeeds");
+    TEST_ASSERT(dmosi_process_get_state(proc) == DMOSI_PROCESS_STATE_TERMINATED,
+                "Process is TERMINATED after a default-action signal");
+    TEST_ASSERT(dmosi_process_get_exit_status(proc) == DMOSI_SIGNAL_EXIT_STATUS(DMOSI_SIGNAL_INT),
+                "Exit status is the signal-derived status after a default-action signal");
+
+    dmosi_process_destroy(proc);
+
+    // Ignore disposition: the signal is dropped, the process keeps running
+    dmosi_process_t proc2 = dmosi_process_create("ignore_signal_proc", "test_module", NULL);
+    TEST_ASSERT(proc2 != NULL, "Create process for ignore-signal test");
+
+    TEST_ASSERT(dmosi_process_set_signal_disposition(proc2, DMOSI_SIGNAL_INT, DMOSI_SIGNAL_DISPOSITION_IGNORE) == 0,
+                "Set ignore disposition succeeds");
+    TEST_ASSERT(dmosi_process_signal(proc2, DMOSI_SIGNAL_INT) == 0,
+                "Delivering an ignored signal succeeds");
+    TEST_ASSERT(dmosi_process_get_state(proc2) == DMOSI_PROCESS_STATE_RUNNING,
+                "Process keeps running after an ignored signal");
+
+    // Catch disposition: the signal is recorded as pending, not acted on
+    TEST_ASSERT(dmosi_process_set_signal_disposition(proc2, DMOSI_SIGNAL_INT, DMOSI_SIGNAL_DISPOSITION_CATCH) == 0,
+                "Set catch disposition succeeds");
+    TEST_ASSERT(dmosi_process_signal(proc2, DMOSI_SIGNAL_INT) == 0,
+                "Delivering a caught signal succeeds");
+    TEST_ASSERT(dmosi_process_get_state(proc2) == DMOSI_PROCESS_STATE_RUNNING,
+                "Process keeps running while a caught signal is pending");
+
+    dmosi_signal_t taken = DMOSI_SIGNAL_NONE;
+    TEST_ASSERT(dmosi_process_take_signal(proc2, &taken) == 0 && taken == DMOSI_SIGNAL_INT,
+                "Taken signal is the one that was delivered");
+    TEST_ASSERT(dmosi_process_take_signal(proc2, &taken) == -EAGAIN,
+                "Taking with no signal pending returns -EAGAIN");
+
+    // Re-deliveries of a pending signal coalesce: two deliveries, one take
+    TEST_ASSERT(dmosi_process_signal(proc2, DMOSI_SIGNAL_INT) == 0, "Deliver a caught signal (first)");
+    TEST_ASSERT(dmosi_process_signal(proc2, DMOSI_SIGNAL_INT) == 0, "Deliver the same caught signal (second)");
+    TEST_ASSERT(dmosi_process_take_signal(proc2, &taken) == 0 && taken == DMOSI_SIGNAL_INT,
+                "First take after two deliveries succeeds");
+    TEST_ASSERT(dmosi_process_take_signal(proc2, &taken) == -EAGAIN,
+                "Coalesced re-deliveries do not queue up a second pending signal");
+
+    dmosi_process_destroy(proc2);
+
+    // A created process never inherits its parent's dispositions or pending signals
+    dmosi_process_t parent = dmosi_process_create("signal_parent", "test_module", NULL);
+    dmosi_process_t child = dmosi_process_create("signal_child", "test_module", parent);
+    TEST_ASSERT(parent != NULL && child != NULL, "Create parent and child for signal inheritance test");
+
+    TEST_ASSERT(dmosi_process_set_signal_disposition(parent, DMOSI_SIGNAL_INT, DMOSI_SIGNAL_DISPOSITION_CATCH) == 0,
+                "Set catch disposition on the parent");
+    TEST_ASSERT(dmosi_process_signal(parent, DMOSI_SIGNAL_INT) == 0,
+                "Deliver a caught signal to the parent");
+
+    dmosi_signal_t child_taken = DMOSI_SIGNAL_NONE;
+    TEST_ASSERT(dmosi_process_take_signal(child, &child_taken) == -EAGAIN,
+                "Child does not inherit the parent's pending signals");
+
+    // The child starts with the default disposition even though the parent catches
+    TEST_ASSERT(dmosi_process_signal(child, DMOSI_SIGNAL_INT) == 0,
+                "Deliver a signal to the child");
+    TEST_ASSERT(dmosi_process_get_state(child) == DMOSI_PROCESS_STATE_TERMINATED,
+                "Child is killed by a default-action signal despite the parent catching it");
+
+    dmosi_process_destroy(child);
+    dmosi_process_destroy(parent);
+
+    // A signal for an already-terminated process is lost without disturbing it
+    dmosi_process_t dead = dmosi_process_create("dead_signal_proc", "test_module", NULL);
+    TEST_ASSERT(dead != NULL, "Create process for signal-after-termination test");
+    TEST_ASSERT(dmosi_process_kill(dead, 5) == 0, "Kill the process");
+    TEST_ASSERT(dmosi_process_signal(dead, DMOSI_SIGNAL_INT) == 0,
+                "Delivering a signal to a terminated process is a no-op");
+    TEST_ASSERT(dmosi_process_get_exit_status(dead) == 5,
+                "Terminated process keeps its original exit status");
+    dmosi_process_destroy(dead);
+
+    // Invalid inputs
+    TEST_ASSERT(dmosi_process_signal(NULL, DMOSI_SIGNAL_INT) == -EINVAL,
+                "Signal a NULL process returns -EINVAL");
+    dmosi_process_t proc3 = dmosi_process_create("invalid_signal_proc", "test_module", NULL);
+    TEST_ASSERT(proc3 != NULL, "Create process for invalid-signal-input test");
+
+    TEST_ASSERT(dmosi_process_signal(proc3, DMOSI_SIGNAL_NONE) == -EINVAL,
+                "Delivering DMOSI_SIGNAL_NONE returns -EINVAL");
+    TEST_ASSERT(dmosi_process_signal(proc3, (dmosi_signal_t)DMOSI_SIGNAL_MAX) == -EINVAL,
+                "Delivering a signal number out of range returns -EINVAL");
+    TEST_ASSERT(dmosi_process_get_state(proc3) == DMOSI_PROCESS_STATE_RUNNING,
+                "Process keeps running after rejected signals");
+
+    TEST_ASSERT(dmosi_process_set_signal_disposition(proc3, DMOSI_SIGNAL_NONE, DMOSI_SIGNAL_DISPOSITION_CATCH) == -EINVAL,
+                "Setting the disposition of DMOSI_SIGNAL_NONE returns -EINVAL");
+    TEST_ASSERT(dmosi_process_set_signal_disposition(proc3, (dmosi_signal_t)DMOSI_SIGNAL_MAX, DMOSI_SIGNAL_DISPOSITION_CATCH) == -EINVAL,
+                "Setting the disposition of an out-of-range signal returns -EINVAL");
+    TEST_ASSERT(dmosi_process_set_signal_disposition(proc3, DMOSI_SIGNAL_INT, (dmosi_signal_disposition_t)99) == -EINVAL,
+                "Setting an invalid disposition returns -EINVAL");
+    TEST_ASSERT(dmosi_process_set_signal_disposition(NULL, DMOSI_SIGNAL_INT, DMOSI_SIGNAL_DISPOSITION_CATCH) == -EINVAL,
+                "Setting the disposition of a NULL process returns -EINVAL");
+
+    TEST_ASSERT(dmosi_process_take_signal(proc3, NULL) == -EINVAL,
+                "Taking with a NULL output returns -EINVAL");
+    TEST_ASSERT(dmosi_process_take_signal(NULL, &taken) == -EINVAL,
+                "Taking from a NULL process returns -EINVAL");
+
+    dmosi_process_destroy(proc3);
+}
+
+// -----------------------------------------
+//
 //      Test: Process fault
 //
 // -----------------------------------------
@@ -995,6 +1120,7 @@ int main(void)
     test_process_module_name();
     test_process_foreground_module();
     test_process_kill();
+    test_process_signals();
     test_process_fault();
     test_process_exit_callback();
     test_process_wait();
