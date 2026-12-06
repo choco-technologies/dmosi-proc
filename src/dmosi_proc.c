@@ -64,6 +64,8 @@ struct dmosi_process
     char* command;                                  /**< Command line the process was started with */
     dmosi_process_stream_t streams[DMOSI_STREAM_COUNT]; /**< Stream slots (stdin/stdout/stderr/stdlog) */
     struct dmosi_process_exit_callback* exit_callbacks; /**< Registered exit callbacks (singly-linked) */
+    volatile uint32_t signal_pending;                   /**< Bitmask of signals caught and not taken yet (bit n = signal n) */
+    dmosi_signal_disposition_t signal_disposition[DMOSI_SIGNAL_MAX]; /**< Disposition of every signal (index = signal number) */
 };
 
 /**
@@ -452,6 +454,13 @@ DMOD_INPUT_API_DECLARATION( dmosi, 1.0, dmosi_process_t, _process_create,(const 
     process->command = NULL;
     process->exit_callbacks = NULL;
     memset(process->streams, 0, sizeof(process->streams));
+    // Signals never carry over to a created process: like a fresh exec, it
+    // starts with the default disposition for every signal and nothing pending.
+    process->signal_pending = 0;
+    for(size_t i = 0; i < DMOSI_SIGNAL_MAX; i++)
+    {
+        process->signal_disposition[i] = DMOSI_SIGNAL_DISPOSITION_DEFAULT;
+    }
     if(!process->name)
     {
         DMOD_LOG_ERROR("Failed to duplicate process name %s for module %s\n", name, module_name);
@@ -1236,5 +1245,116 @@ DMOD_INPUT_API_DECLARATION( dmosi, 1.0, int, _process_unregister_exit_callback, 
 
     Dmod_Free(target);
     DMOD_LOG_VERBOSE("Unregistered exit callback on process %s\n", process->name);
+    return 0;
+}
+
+//==============================================================================
+//                              Signal API
+//==============================================================================
+
+DMOD_INPUT_API_DECLARATION( dmosi, 1.0, int, _process_signal, (dmosi_process_t process, dmosi_signal_t signal) )
+{
+    if(!validate_process(process))
+    {
+        DMOD_LOG_ERROR("Cannot signal an invalid process\n");
+        return -EINVAL;
+    }
+    if(signal == DMOSI_SIGNAL_NONE || (int)signal >= DMOSI_SIGNAL_MAX)
+    {
+        DMOD_LOG_ERROR("Cannot deliver invalid signal %d to process %s\n", (int)signal, process->name);
+        return -EINVAL;
+    }
+
+    Dmod_EnterCritical();
+    dmosi_signal_disposition_t disposition = process->signal_disposition[signal];
+    bool alive = (process->state == DMOSI_PROCESS_STATE_CREATED ||
+                  process->state == DMOSI_PROCESS_STATE_RUNNING ||
+                  process->state == DMOSI_PROCESS_STATE_SUSPENDED);
+    Dmod_ExitCritical();
+
+    if(!alive)
+    {
+        // A signal for a process that has already terminated is lost, exactly
+        // like a signal racing a process's own exit on a real OS.
+        return 0;
+    }
+
+    if(disposition == DMOSI_SIGNAL_DISPOSITION_IGNORE)
+    {
+        return 0;
+    }
+
+    if(disposition == DMOSI_SIGNAL_DISPOSITION_CATCH)
+    {
+        Dmod_EnterCritical();
+        process->signal_pending |= (1u << (uint32_t)signal);
+        Dmod_ExitCritical();
+        DMOD_LOG_VERBOSE("Signal %d made pending on process %s\n", (int)signal, process->name);
+        return 0;
+    }
+
+    // Default action: terminate the process - and everything spawned under it -
+    // with the signal-derived exit status. When called from a thread of the
+    // signaled process itself (the terminal case: Ctrl+C arrives while the
+    // foreground process reads its own stdin) this does not return, just like
+    // dmosi_process_fault() does not.
+    return dmosi_process_kill(process, DMOSI_SIGNAL_EXIT_STATUS(signal));
+}
+
+DMOD_INPUT_API_DECLARATION( dmosi, 1.0, int, _process_set_signal_disposition, (dmosi_process_t process, dmosi_signal_t signal, dmosi_signal_disposition_t disposition) )
+{
+    if(!validate_process(process))
+    {
+        DMOD_LOG_ERROR("Cannot set a signal disposition on an invalid process\n");
+        return -EINVAL;
+    }
+    if(signal == DMOSI_SIGNAL_NONE || (int)signal >= DMOSI_SIGNAL_MAX)
+    {
+        DMOD_LOG_ERROR("Cannot set the disposition of invalid signal %d\n", (int)signal);
+        return -EINVAL;
+    }
+    if(disposition < DMOSI_SIGNAL_DISPOSITION_DEFAULT || disposition > DMOSI_SIGNAL_DISPOSITION_CATCH)
+    {
+        DMOD_LOG_ERROR("Cannot set invalid signal disposition %d\n", (int)disposition);
+        return -EINVAL;
+    }
+
+    Dmod_EnterCritical();
+    process->signal_disposition[signal] = disposition;
+    Dmod_ExitCritical();
+
+    DMOD_LOG_VERBOSE("Set disposition %d of signal %d on process %s\n", (int)disposition, (int)signal, process->name);
+    return 0;
+}
+
+DMOD_INPUT_API_DECLARATION( dmosi, 1.0, int, _process_take_signal, (dmosi_process_t process, dmosi_signal_t* signal) )
+{
+    if(!validate_process(process) || !signal)
+    {
+        DMOD_LOG_ERROR("Cannot take a signal: invalid process handle or NULL output\n");
+        return -EINVAL;
+    }
+
+    Dmod_EnterCritical();
+    uint32_t pending = process->signal_pending;
+    dmosi_signal_t taken = DMOSI_SIGNAL_NONE;
+    for(uint32_t s = DMOSI_SIGNAL_NONE + 1; s < (uint32_t)DMOSI_SIGNAL_MAX; s++)
+    {
+        if(pending & (1u << s))
+        {
+            taken = (dmosi_signal_t)s;
+            process->signal_pending = pending & ~(1u << s);
+            break;
+        }
+    }
+    Dmod_ExitCritical();
+
+    if(taken == DMOSI_SIGNAL_NONE)
+    {
+        return -EAGAIN;
+    }
+
+    *signal = taken;
+    DMOD_LOG_VERBOSE("Took pending signal %d on process %s\n", (int)taken, process->name);
     return 0;
 }
